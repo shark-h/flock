@@ -1,0 +1,238 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>A Day in the Flock</title>
+<meta name="description" content="A starling murmuration that keeps the real sky's hours. It computes today's sunrise and sunset for your place — or Agra, where it was born — and gathers into the flock at the actual dusk.">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🐦</text></svg>">
+<style>
+  html,body{margin:0;height:100%;background:#05070c;overflow:hidden;
+    font-family:-apple-system,"Roboto",system-ui,sans-serif;
+    -webkit-user-select:none;user-select:none;-webkit-tap-highlight-color:transparent;}
+  canvas{display:block;width:100vw;height:100vh;}
+  #clock{position:fixed;left:0;right:0;bottom:5.5vh;text-align:center;font-weight:200;
+    letter-spacing:.35em;font-variant-numeric:tabular-nums;pointer-events:none;
+    transition:color 2.5s linear;}
+  #time{font-size:clamp(30px,8.5vw,66px);line-height:1;}
+  #place{margin-top:1.6vh;font:inherit;font-size:clamp(9px,2.7vw,14px);letter-spacing:.42em;
+    text-transform:uppercase;color:inherit;background:transparent;pointer-events:auto;cursor:pointer;
+    display:inline-block;padding:.4em .2em;border:0;border-bottom:1px solid transparent;
+    transition:color .4s,border-color .4s;opacity:.9;}
+  #place:hover{border-bottom-color:currentColor;}
+  /* chooser */
+  #ask{position:fixed;inset:0;display:none;align-items:center;justify-content:center;
+    background:rgba(3,5,10,.62);backdrop-filter:blur(3px);-webkit-backdrop-filter:blur(3px);z-index:5;}
+  #ask.open{display:flex;}
+  .card{background:#0e1220;border:1px solid rgba(226,232,240,.14);border-radius:14px;
+    padding:26px 24px;max-width:330px;width:86vw;color:#e2e8f0;text-align:center;
+    box-shadow:0 24px 60px rgba(0,0,0,.5);}
+  .card h2{font-size:15px;font-weight:400;letter-spacing:.02em;margin:0 0 6px;}
+  .card p{font-size:12.5px;line-height:1.6;color:#9aa3b2;margin:0 0 18px;}
+  .card button{display:block;width:100%;margin:8px 0;padding:11px 14px;border-radius:9px;
+    border:1px solid rgba(226,232,240,.16);background:#161c2e;color:#e2e8f0;
+    font-size:13px;letter-spacing:.02em;cursor:pointer;transition:background .2s,border-color .2s;}
+  .card button:hover{background:#1e2740;border-color:rgba(226,232,240,.34);}
+  .card button.primary{background:#2a3a5e;border-color:#3a5080;}
+  .card .note{font-size:11px;color:#6b7486;margin:14px 0 0;letter-spacing:.03em;}
+  .card .dismiss{margin-top:6px;background:transparent;border-color:transparent;color:#7d8496;}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="clock"><div id="time">--:--</div><button id="place">&nbsp;</button></div>
+
+<div id="ask"><div class="card">
+  <h2>Whose sky?</h2>
+  <p>This is a murmuration on the real clock — it gathers at your actual dusk. Show it where you are, or visit the sky where it was born.</p>
+  <button class="primary" id="btn-here">Use my location</button>
+  <button id="btn-agra">Agra, India · the origin</button>
+  <button id="btn-local">Just use my local time</button>
+  <p class="note" id="ask-note">Nothing is stored or sent anywhere but your own browser.</p>
+  <button class="dismiss" id="btn-close">close</button>
+</div></div>
+
+<script>
+"use strict";
+const cv=document.getElementById('c'), g=cv.getContext('2d');
+let W,H,DPR;
+function resize(){DPR=Math.min(window.devicePixelRatio||1,2);
+  W=cv.width=Math.round(innerWidth*DPR); H=cv.height=Math.round(innerHeight*DPR);}
+addEventListener('resize',resize); resize();
+
+const qs=new URLSearchParams(location.search);
+const KIOSK=qs.has('kiosk');           // phone build: pinned, no chrome, tap = fullscreen
+const AGRA={lat:27.18,lon:78.01,tz:5.5,name:'Agra'};
+
+// ---- resolve which place we're showing ------------------------------------
+function browserTZ(){ return -new Date().getTimezoneOffset()/60; }
+function tzName(){ try{return Intl.DateTimeFormat().resolvedOptions().timeZone||'';}catch(e){return '';} }
+function estimate(){                     // no prompt, no permission: your local sky, roughly
+  const tz=browserTZ();
+  const z=tzName();
+  const city=z.includes('/')?z.split('/').pop().replace(/_/g,' '):'';
+  return {lat:34, lon:tz*15, tz, name:city||'your sky', rough:true};
+}
+function load(){ try{return JSON.parse(localStorage.getItem('flock.place')||'null');}catch(e){return null;} }
+function save(p){ try{localStorage.setItem('flock.place',JSON.stringify(p));}catch(e){} }
+
+let PLACE, firstRun=false;
+(function resolve(){
+  if(qs.get('place')==='agra'||KIOSK){ PLACE=AGRA; return; }
+  const la=parseFloat(qs.get('lat')), lo=parseFloat(qs.get('lon'));
+  if(isFinite(la)&&isFinite(lo)){ PLACE={lat:la,lon:lo,tz:isFinite(+qs.get('tz'))?+qs.get('tz'):browserTZ(),name:qs.get('name')||'here'}; return; }
+  const saved=load();
+  if(saved){ PLACE=saved; return; }
+  PLACE=estimate(); firstRun=true;      // first visit: run with an estimate, and offer to refine
+})();
+
+// ---- time & sun -----------------------------------------------------------
+function placeNow(){
+  const o=qs.get('clock');
+  const base=new Date(Date.now()+PLACE.tz*3600000);
+  if(o&&/^\d{1,2}:\d{2}$/.test(o)){const[a,b]=o.split(':'); base.setUTCHours(+a,+b,0,0);}
+  return base;
+}
+const hoursOf=d=>d.getUTCHours()+d.getUTCMinutes()/60+d.getUTCSeconds()/3600;
+function sunTimes(d){
+  const rad=Math.PI/180, LAT=PLACE.lat, LON=PLACE.lon, TZ=PLACE.tz;
+  const y=d.getUTCFullYear(), mo=d.getUTCMonth()+1, da=d.getUTCDate();
+  const a=Math.floor((14-mo)/12), yy=y+4800-a, mm=mo+12*a-3;
+  const JDN=da+Math.floor((153*mm+2)/5)+365*yy+Math.floor(yy/4)-Math.floor(yy/100)+Math.floor(yy/400)-32045;
+  const n=Math.round(JDN-2451545.0+0.0008);
+  const Jstar=n-LON/360;                 // east-positive longitude
+  const M=(357.5291+0.98560028*Jstar)%360, Mr=M*rad;
+  const C=1.9148*Math.sin(Mr)+0.0200*Math.sin(2*Mr)+0.0003*Math.sin(3*Mr);
+  const lam=(M+C+180+102.9372)%360, lr=lam*rad;
+  const Jtransit=2451545.0+Jstar+0.0053*Math.sin(Mr)-0.0069*Math.sin(2*lr);
+  const decl=Math.asin(Math.sin(lr)*Math.sin(23.44*rad));
+  const cosW=(Math.sin(-0.833*rad)-Math.sin(LAT*rad)*Math.sin(decl))/(Math.cos(LAT*rad)*Math.cos(decl));
+  let daylen=true, w=90;
+  if(cosW<=-1){daylen=false;w=180;} else if(cosW>=1){daylen=false;w=0;} else w=Math.acos(cosW)/rad;
+  const toLocal=J=>{const ms=(J-2440587.5)*86400000+TZ*3600000; return ((ms/3600000)%24+24)%24;};
+  return {sunrise:toLocal(Jtransit-w/360), sunset:toLocal(Jtransit+w/360)};
+}
+let anchors=null, anchorKey='';
+function anchorsFor(d){
+  const key=PLACE.name+'|'+d.getUTCFullYear()+'-'+d.getUTCMonth()+'-'+d.getUTCDate();
+  if(key!==anchorKey){
+    const {sunrise:sr,sunset:ss}=sunTimes(d);
+    anchors={DAWN0:sr-0.7,DAWN1:sr+0.6,DAY:sr+2.5,DUSK0:ss-1.3,DUSK_PEAK:ss-0.15,DUSK1:ss+0.5,NIGHT:ss+1.3};
+    anchorKey=key;
+  }
+  return anchors;
+}
+
+const clamp=(x,a,b)=>x<a?a:x>b?b:x, smooth=t=>t*t*(3-2*t), seg=(h,a,b)=>smooth(clamp((h-a)/(b-a),0,1));
+const P={
+  night:[[0,'#05070c'],[.55,'#080b14'],[.85,'#0d101c'],[1,'#141326']],
+  dawn: [[0,'#0e1524'],[.5,'#232338'],[.78,'#4a3550'],[1,'#7a4a4a']],
+  day:  [[0,'#1a2740'],[.5,'#24405e'],[.8,'#3f5f74'],[1,'#6b7f84']],
+  dusk: [[0,'#0a0e14'],[.55,'#111726'],[.82,'#26243a'],[1,'#3a2b39']],
+};
+const hx=h=>[parseInt(h.slice(1,3),16),parseInt(h.slice(3,5),16),parseInt(h.slice(5,7),16)];
+function mix(c1,c2,t){const a=hx(c1),b=hx(c2);return `rgb(${Math.round(a[0]+(b[0]-a[0])*t)},${Math.round(a[1]+(b[1]-a[1])*t)},${Math.round(a[2]+(b[2]-a[2])*t)})`;}
+const blend=(A,B,t)=>A.map((s,i)=>[s[0],mix(s[1],B[i][1],t)]);
+function stateFor(h,an){
+  const {DAWN0,DAWN1,DAY,DUSK0,DUSK_PEAK,DUSK1,NIGHT}=an; let pal,label,ember;
+  if(h<DAWN0){pal=P.night;label='night';ember=0;}
+  else if(h<DAWN1){const t=seg(h,DAWN0,DAWN1);pal=blend(P.night,P.dawn,t);label='dawn';ember=t;}
+  else if(h<DAY){const t=seg(h,DAWN1,DAY);pal=blend(P.dawn,P.day,t);label='morning';ember=1-t*0.6;}
+  else if(h<DUSK0){pal=P.day;label='day';ember=0.15;}
+  else if(h<DUSK_PEAK){const t=seg(h,DUSK0,DUSK_PEAK);pal=blend(P.day,P.dusk,t);label='dusk';ember=0.2+0.8*t;}
+  else if(h<DUSK1){const t=seg(h,DUSK_PEAK,DUSK1);pal=P.dusk;label='dusk';ember=1-0.3*t;}
+  else if(h<NIGHT){const t=seg(h,DUSK1,NIGHT);pal=blend(P.dusk,P.night,t);label='nightfall';ember=0.7*(1-t);}
+  else{pal=P.night;label='night';ember=0;}
+  const starA=clamp(Math.max(seg(h,DUSK1,NIGHT),1-seg(h,DAWN0,DAWN1)),0,1);
+  const dusk=Math.exp(-Math.pow((h-DUSK_PEAK)/1.5,2)), dawnScatter=seg(h,DAWN0,DAWN1)*(1-seg(h,DAWN1,DAY));
+  let active,gather,roost,speed;
+  if(h>=NIGHT||h<DAWN0){active=0.06;gather=0.02;roost=1;speed=0.5;}
+  else{active=0.28+0.72*dusk+0.35*dawnScatter;gather=0.15+0.85*dusk;roost=clamp(seg(h,DUSK1,NIGHT),0,1);speed=0.8+0.5*dusk;}
+  return {pal,label,ember,starA,gather,active:clamp(active,0,1),speed,roost};
+}
+
+// ---- flock ----------------------------------------------------------------
+const MAX=210, birds=[]; const rnd=(a,b)=>a+Math.random()*(b-a);
+for(let i=0;i<MAX;i++){const a=rnd(0,6.28),s=rnd(.9,1.6);birds.push({x:rnd(0,1),y:rnd(0,1),vx:Math.cos(a)*s,vy:Math.sin(a)*s});}
+let inited=false; function initPix(){for(const b of birds){b.x*=W;b.y*=H;}inited=true;}
+const STARS=[]; for(let i=0;i<120;i++)STARS.push({x:Math.random(),y:Math.random()*0.75,r:rnd(0.6,1.6),ph:rnd(0,6.28)});
+let at=Math.random()*1000, ax=0.5, ay=0.4;
+function stepFlock(st,scale){
+  at+=0.0016; ax=W*(0.5+0.32*Math.sin(at)+0.10*Math.sin(at*2.3)); ay=H*(0.40+0.24*Math.sin(at*0.8+1.7)+0.06*Math.cos(at*1.9));
+  const roostX=W*0.5, roostY=H*0.9, N=Math.max(6,Math.round(MAX*st.active));
+  const PN=(34+22*st.gather)*scale, PN2=PN*PN, maxS=2.4*st.speed*scale, minS=1.0*st.speed*scale;
+  const cohF=0.0009+0.0016*st.gather, aliF=0.03+0.05*st.gather;
+  for(let i=0;i<N;i++){const b=birds[i];let ax2=0,ay2=0,cx=0,cy=0,sx=0,sy=0,n=0,sep=0;
+    for(let j=0;j<N;j++){if(j===i)continue;const o=birds[j];const dx=o.x-b.x,dy=o.y-b.y,d2=dx*dx+dy*dy;
+      if(d2<PN2&&d2>0.0001){ax2+=o.vx;ay2+=o.vy;cx+=o.x;cy+=o.y;n++;
+        if(d2<(15*scale)*(15*scale)){const inv=1/Math.sqrt(d2);sx-=dx*inv;sy-=dy*inv;sep++;}}}
+    if(n>0){ax2/=n;ay2/=n;b.vx+=(ax2-b.vx)*aliF+((cx/n)-b.x)*cohF;b.vy+=(ay2-b.vy)*aliF+((cy/n)-b.y)*cohF;}
+    if(sep>0){b.vx+=sx*0.28;b.vy+=sy*0.28;}
+    const tx=roostX*st.roost+ax*(1-st.roost), ty=roostY*st.roost+ay*(1-st.roost), pull=0.00035+0.0012*st.roost;
+    b.vx+=(tx-b.x)*pull;b.vy+=(ty-b.y)*pull;b.vx+=rnd(-0.06,0.06);b.vy+=rnd(-0.06,0.06);
+    let sp=Math.hypot(b.vx,b.vy);
+    if(sp>maxS){b.vx=b.vx/sp*maxS;b.vy=b.vy/sp*maxS;}else if(sp<minS){b.vx=b.vx/sp*minS;b.vy=b.vy/sp*minS;}
+    b.x+=b.vx;b.y+=b.vy;const m=30*scale;
+    if(b.x<-m)b.x=W+m;else if(b.x>W+m)b.x=-m; if(b.y<-m)b.y=H+m;else if(b.y>H+m)b.y=-m;}
+  return N;
+}
+function draw(st,N,scale,phase){
+  const grd=g.createLinearGradient(0,0,0,H); for(const s of st.pal)grd.addColorStop(s[0],s[1]);
+  g.fillStyle=grd; g.fillRect(0,0,W,H);
+  if(st.ember>0.01){const gl=g.createRadialGradient(W*0.5,H*1.02,0,W*0.5,H*1.02,H*0.6);
+    gl.addColorStop(0,`rgba(214,140,110,${0.18*st.ember})`);gl.addColorStop(1,'rgba(214,140,110,0)');g.fillStyle=gl;g.fillRect(0,0,W,H);}
+  if(st.starA>0.01){for(const s of STARS){const tw=0.6+0.4*Math.sin(phase*1.4+s.ph);
+    g.fillStyle=`rgba(226,232,240,${st.starA*tw*0.7})`;g.beginPath();g.arc(s.x*W,s.y*H,s.r*scale,0,6.2832);g.fill();}}
+  g.fillStyle='rgba(10,12,18,0.88)'; const L=4.3*scale,w=1.35*scale;
+  for(let i=0;i<N;i++){const b=birds[i],sp=Math.hypot(b.vx,b.vy)||1,ux=b.vx/sp,uy=b.vy/sp;
+    g.beginPath();g.moveTo(b.x+ux*L,b.y+uy*L);g.lineTo(b.x-uy*w,b.y+ux*w);g.lineTo(b.x-ux*L*0.5,b.y-uy*L*0.5);g.lineTo(b.x+uy*w,b.y-ux*w);g.closePath();g.fill();}
+}
+
+// ---- ui: location chooser --------------------------------------------------
+const timeEl=document.getElementById('time'), placeEl=document.getElementById('place'), box=document.getElementById('clock');
+const ask=document.getElementById('ask'), askNote=document.getElementById('ask-note');
+function setPlace(p){ PLACE=p; anchorKey=''; lastMin=-1; if(!p.rough&&!p.transient) save(p); }
+function openAsk(){ if(!KIOSK) ask.classList.add('open'); }
+function closeAsk(){ ask.classList.remove('open'); }
+placeEl.addEventListener('click',e=>{e.stopPropagation();openAsk();});
+function useLocalTime(){ const e=estimate(); setPlace({lat:e.lat,lon:e.lon,tz:e.tz,name:e.name}); } // explicit -> persisted
+document.getElementById('btn-agra').onclick=()=>{ setPlace({...AGRA}); closeAsk(); };
+document.getElementById('btn-local').onclick=()=>{ useLocalTime(); closeAsk(); };
+document.getElementById('btn-close').onclick=()=>{ if(!load()) useLocalTime(); closeAsk(); }; // remember the estimate so we don't re-ask
+document.getElementById('btn-here').onclick=()=>{
+  if(!navigator.geolocation){ askNote.textContent='Location is unavailable in this view — try opening it directly.'; return; }
+  askNote.textContent='Asking your browser…';
+  navigator.geolocation.getCurrentPosition(
+    pos=>{ setPlace({lat:pos.coords.latitude,lon:pos.coords.longitude,tz:browserTZ(),name:'your sky'}); closeAsk(); askNote.textContent='Nothing is stored or sent anywhere but your own browser.'; },
+    err=>{ askNote.textContent = err.code===1 ? 'No problem — using your local time instead.' : 'Location unavailable here — using your local time.'; setPlace(estimate()); },
+    {enableHighAccuracy:false, timeout:8000, maximumAge:3600000});
+};
+if(KIOSK){                              // phone: tap anywhere -> fullscreen
+  function goFS(){const el=document.documentElement,r=el.requestFullscreen||el.webkitRequestFullscreen;
+    if(r) try{const p=r.call(el);if(p&&p.catch)p.catch(()=>{});}catch(e){}}
+  addEventListener('click',goFS,{passive:true});
+  document.addEventListener('fullscreenchange',()=>{if(!document.fullscreenElement)setTimeout(goFS,800);});
+  placeEl.style.pointerEvents='none';
+}
+if(firstRun) setTimeout(openAsk,1400);  // gently ask on the very first visit
+
+// ---- loop ------------------------------------------------------------------
+let lastMin=-1,last=0,phase=0;
+function loop(t){
+  requestAnimationFrame(loop);
+  if(t-last<33)return; last=t; phase+=0.03;
+  if(!inited)initPix();
+  const d=placeNow(), h=hoursOf(d), an=anchorsFor(d), st=stateFor(h,an), scale=DPR;
+  const N=stepFlock(st,scale); draw(st,N,scale,phase);
+  const mm=d.getUTCMinutes(), hh=d.getUTCHours();
+  if(mm!==lastMin){ lastMin=mm;
+    timeEl.textContent=String(hh).padStart(2,'0')+':'+String(mm).padStart(2,'0');
+    placeEl.textContent=st.label+' · '+PLACE.name;
+    const lite=st.label==='day'||st.label==='morning';
+    box.style.color=lite?'rgba(20,28,38,.42)':'rgba(226,232,240,.32)';
+  }
+}
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
